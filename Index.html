@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CD Remote</title>
+<meta name="theme-color" content="#0e1116">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230e1116'/%3E%3Ccircle cx='32' cy='32' r='22' fill='%23c9d3e0'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%230e1116'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#0e1116;--panel:#171b22;--ink:#eef2f7;--dim:#8b95a5;--accent:#4fd1c5;--stop:#f2706a;--line:#262c36}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;display:flex;justify-content:center}
+main{width:100%;max-width:440px;padding:20px 18px 32px;display:flex;flex-direction:column;gap:18px}
+header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:22px;font-weight:600}
+.pill{font-size:13px;padding:4px 10px;border-radius:99px;background:var(--panel);color:var(--dim);border:1px solid var(--line)}
+.pill.on{color:var(--accent);border-color:var(--accent)}
+.disc{position:relative;aspect-ratio:1;width:72%;margin:6px auto;border-radius:50%;background:conic-gradient(from 20deg,#c9d3e0,#e9eef5,#b7c2d1,#dfe6ef,#c9d3e0);box-shadow:0 0 0 10px var(--panel)}
+.disc::after{content:"";position:absolute;inset:40%;border-radius:50%;background:var(--bg);box-shadow:0 0 0 8px #9aa6b6}
+.disc.spin{animation:spin 2.4s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.state{text-align:center;font-size:15px;color:var(--dim)}
+.state b{color:var(--ink);font-weight:600}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+button{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:16px;min-height:64px;font-size:17px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;touch-action:manipulation}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.35}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#play{background:var(--accent);color:#06201d;border-color:var(--accent)}
+#stop{color:var(--stop)}
+#connect{min-height:56px;background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#connect.on{background:var(--panel);color:var(--ink);border-color:var(--line)}
+.vol{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px;display:grid;grid-template-columns:64px 1fr 64px;align-items:center;gap:12px}
+.vol button{min-height:56px;font-size:26px}
+.bar{height:12px;border-radius:99px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.vol small{grid-column:1/-1;text-align:center;color:var(--dim);font-size:13px}
+.msg{font-size:14px;color:var(--dim);text-align:center;min-height:1.5em}
+.msg.err{color:var(--stop)}
+svg{width:22px;height:22px;fill:currentColor}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>CD Remote</h1>
+    <span class="pill" id="pill">Not connected</span>
+  </header>
+
+  <div class="disc" id="disc" aria-hidden="true"></div>
+  <p class="state" id="state">Tap <b>Connect</b> to find ESP32-Media</p>
+
+  <button id="connect">Connect</button>
+
+  <div class="row">
+    <button id="play" disabled aria-label="Play or pause">
+      <svg viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></svg>Play / Pause
+    </button>
+    <button id="stop" disabled aria-label="Stop">
+      <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>Stop
+    </button>
+  </div>
+
+  <div class="vol">
+    <button id="voldn" disabled aria-label="Volume down">−</button>
+    <div class="bar"><i id="volbar"></i></div>
+    <button id="volup" disabled aria-label="Volume up">+</button>
+    <small id="vollabel">Volume –</small>
+  </div>
+
+  <p class="msg" id="msg"></p>
+</main>
+
+<script>
+{
+  // Must match the ESP32 sketch
+  const SERVICE = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  const STATUS  = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  const COMMAND = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+  const VOL_MAX = 30;   // same as VOL_MAX in the sketch
+
+  const $ = id => document.getElementById(id);
+  const ctrls = ["play", "stop", "volup", "voldn"].map($);
+  let device = null, cmdChar = null, queue = Promise.resolve(), userDisconnect = false;
+
+  const say = (t, err) => { $("msg").textContent = t; $("msg").className = err ? "msg err" : "msg"; };
+
+  function setConnected(on) {
+    ctrls.forEach(b => b.disabled = !on);
+    $("pill").textContent = on ? "Connected" : "Not connected";
+    $("pill").classList.toggle("on", on);
+    $("connect").textContent = on ? "Disconnect" : "Connect";
+    $("connect").classList.toggle("on", on);
+    if (!on) { $("disc").classList.remove("spin"); }
+  }
+
+  function showStatus(text) {
+    const s = Object.fromEntries(text.split(";").map(p => p.split("=")));
+    const playing = s.state === "playing";
+    $("disc").classList.toggle("spin", playing);
+    $("state").innerHTML = playing ? "<b>Playing</b>" : "<b>Stopped</b>";
+    if (s.vol !== undefined) {
+      const v = parseInt(s.vol, 10);
+      $("volbar").style.width = Math.max(0, Math.min(100, v / VOL_MAX * 100)) + "%";
+      $("vollabel").textContent = "Volume " + v + " / " + VOL_MAX;
+    }
+  }
+
+  async function connect() {
+    if (!navigator.bluetooth) {
+      say("This browser can't use Bluetooth. On Android, open this page in Chrome.", true);
+      return;
+    }
+    try {
+      userDisconnect = false;
+      if (!device) {
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [SERVICE] }, { name: "ESP32-Media" }],
+          optionalServices: [SERVICE]
+        });
+        device.addEventListener("gattserverdisconnected", onDisconnected);
+      }
+      say("Connecting…");
+      const server  = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE);
+      cmdChar = await service.getCharacteristic(COMMAND);
+      const statusChar = await service.getCharacteristic(STATUS);
+      statusChar.addEventListener("characteristicvaluechanged",
+        e => showStatus(new TextDecoder().decode(e.target.value)));
+      await statusChar.startNotifications();
+      showStatus(new TextDecoder().decode(await statusChar.readValue()));
+      setConnected(true);
+      say("");
+    } catch (e) {
+      if (e.name === "NotFoundError") say("No device chosen.");
+      else say("Couldn't connect: " + e.message, true);
+      setConnected(false);
+    }
+  }
+
+  async function onDisconnected() {
+    setConnected(false);
+    cmdChar = null;
+    if (userDisconnect) { say("Disconnected."); return; }
+    for (let i = 1; i <= 3; i++) {          // try to get back automatically
+      say("Connection lost – retrying (" + i + "/3)…");
+      await new Promise(r => setTimeout(r, 1500));
+      try { await connect(); if (cmdChar) return; } catch (e) {}
+    }
+    say("Lost connection. Tap Connect to try again.", true);
+  }
+
+  function send(cmd) {
+    if (!cmdChar) return;
+    // Queue writes so two quick taps don't collide
+    queue = queue.then(() => cmdChar.writeValue(new TextEncoder().encode(cmd)))
+                 .catch(e => say("Send failed: " + e.message, true));
+    if (navigator.vibrate) navigator.vibrate(15);
+  }
+
+  $("connect").addEventListener("click", () => {
+    if (device && device.gatt.connected) { userDisconnect = true; device.gatt.disconnect(); }
+    else connect();
+  });
+  $("play").addEventListener("click",  () => send("play"));
+  $("stop").addEventListener("click",  () => send("stop"));
+  $("volup").addEventListener("click", () => send("vol+"));
+  $("voldn").addEventListener("click", () => send("vol-"));
+
+  if (!navigator.bluetooth) say("Open this page in Chrome on Android to use Bluetooth.", true);
+}
+</script>
+</body>
+</html>
